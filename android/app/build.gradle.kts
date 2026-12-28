@@ -58,6 +58,14 @@ android {
             signingConfig = signingConfigs.getByName(
                 if (keystorePropertiesFile.exists()) "release" else "debug"
             )
+            // No code shrinking. Flutter turns R8 on for release builds, and R8
+            // removes Kotlin methods that Dart reaches only through JNI
+            // (shared_preferences_android 2.5 / path_provider_android 2.3 use
+            // package:jni): the release APK died at startup with
+            // NoSuchMethodError: SharedPreferencesApiRegistrar.getAll. Debug
+            // builds never shrink, so only the release build showed it.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }
