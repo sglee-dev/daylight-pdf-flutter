@@ -34,8 +34,8 @@ name: Release
 #   1. check  — the tag must equal pubspec.yaml's version, and every
 #               translation must be present (conventions/versioning.md,
 #               localization.md)
-#   2. build  — Windows / Linux in parallel (this fork: the macOS job is removed,
-#               there is no Apple Developer ID certificate here)
+#   2. build  — Windows / Android in parallel (this fork: the macOS and Linux jobs
+#               are removed — only Windows and Android are built here)
 #   3. release — only once both succeed, one GitHub Release with every
 #               asset plus SHA256SUMS.txt. If any build fails, nothing is
 #               published.
@@ -209,89 +209,74 @@ jobs:
           path: dist/*-windows-x64-setup.exe
           if-no-files-found: error
 
-  build-linux:
+  # This fork: a signed release APK. Needs the ANDROID_KEYSTORE_BASE64 /
+  # ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets
+  # (this fork's own keystore). Without them the job fails rather than ship an
+  # APK signed with a throwaway debug key, which could never be updated.
+  build-android:
     needs: check
     runs-on: ubuntu-latest
     env:
       FILE_NAME: ${{ needs.check.outputs.file_name }}
       VERSION: ${{ needs.check.outputs.version }}
-      DISPLAY_NAME: ${{ needs.check.outputs.display_name }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      # Standard toolchain flutter doctor recommends for Linux desktop
-      # builds. Add any extra apt packages your plugins need alongside these.
-      - name: Install native build tools
+      # android/app/build.gradle.kts reads android/key.properties; storeFile is
+      # relative to android/.
+      - name: Write signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+          for NAME in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!NAME}" ]; then
+              echo "::error::Secret $NAME is not set"
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release.jks
+          {
+            echo "storeFile=release.jks"
+            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+          } > android/key.properties
 
       - run: flutter pub get
 
-      - run: flutter build linux --release --dart-define=APP_VERSION=${{ env.VERSION }}
+      - run: flutter build apk --release --dart-define=APP_VERSION=${{ env.VERSION }}
 
-      # conventions/packaging.md §4: the bundle plus an icon, a .desktop
-      # entry and linux/install.sh, which puts the app under ~/.local so it
-      # shows up in the desktop's app launcher.
-      - name: Package tarball
-        run: |
-          BINARY_NAME=$(grep -oE 'set\(BINARY_NAME "[^"]+"\)' linux/CMakeLists.txt | sed -E 's/.*"(.*)".*/\1/')
-          APP_ID=$(grep -oE 'set\(APPLICATION_ID "[^"]+"\)' linux/CMakeLists.txt | sed -E 's/.*"(.*)".*/\1/')
-          test -n "$BINARY_NAME"
-          test -n "$APP_ID"
-          case "$APP_ID" in com.example.*) echo "::error::linux/CMakeLists.txt APPLICATION_ID is still $APP_ID (conventions/identity.md §3)"; exit 1 ;; esac
+      - name: Name the APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk "${FILE_NAME}-${VERSION}-android.apk"
 
-          # 512px, written by common/tool/icon/generate_icons.py.
-          ICON=linux/runner/resources/app_icon.png
-          test -f "$ICON" || { echo "::error::$ICON missing — run tool/icon/generate_icons.py"; exit 1; }
-
-          STAGE_DIR="$FILE_NAME"
-          rm -rf "$STAGE_DIR"
-          cp -r build/linux/x64/release/bundle "$STAGE_DIR"
-
-          mkdir -p "$STAGE_DIR/share/icons/hicolor/512x512/apps" "$STAGE_DIR/share/applications"
-          cp "$ICON" "$STAGE_DIR/share/icons/hicolor/512x512/apps/$APP_ID.png"
-
-          # The .desktop file's name must equal APPLICATION_ID so GNOME ties
-          # the running window to it (StartupWMClass).
-          # MimeType lists what the app opens (keep in sync with lib/home/open_files.dart,
-          # installer/windows/app.iss and macos/Runner/Info.plist); %F passes the files.
-          # A PDF opens in the viewer, the rest in the Convert screen.
-          cat > "$STAGE_DIR/share/applications/$APP_ID.desktop" <<EOF
-          [Desktop Entry]
-          Type=Application
-          Name=$DISPLAY_NAME
-          Exec="@INSTALL_DIR@/$BINARY_NAME" %F
-          Icon=$APP_ID
-          StartupWMClass=$APP_ID
-          Terminal=false
-          Categories=Office;Viewer;Graphics;
-          MimeType=application/pdf;application/illustrator;application/postscript;image/svg+xml;image/png;image/jpeg;image/bmp;image/gif;image/webp;image/tiff;
-          EOF
-          sed -i 's/^[[:space:]]*//' "$STAGE_DIR/share/applications/$APP_ID.desktop"
-
-          sed -e "s|@FILE_NAME@|$FILE_NAME|g" -e "s|@APP_ID@|$APP_ID|g" \
-            linux/install.sh > "$STAGE_DIR/install.sh"
-          chmod +x "$STAGE_DIR/install.sh"
-
-          tar czf "${FILE_NAME}-${VERSION}-linux-x64.tar.gz" "$STAGE_DIR"
+      - name: Remove signing key
+        if: always()
+        run: rm -f android/release.jks android/key.properties
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-tarball
-          path: "*-linux-x64.tar.gz"
+          name: android-apk
+          path: "*-android.apk"
           if-no-files-found: error
 
   release:
     # Only when asked to publish, and only for a tag (conventions/tagging.md §3).
     if: github.ref_type == 'tag' && inputs.publish
     runs-on: ubuntu-latest
-    needs: [check, build-windows, build-linux]
+    needs: [check, build-windows, build-android]
     permissions:
       contents: write
     steps:
